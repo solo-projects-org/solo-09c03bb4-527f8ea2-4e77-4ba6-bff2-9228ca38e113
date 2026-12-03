@@ -171,11 +171,13 @@
       </label>
       <button class="btn primary" type="submit" id="trial-btn">开始试算</button>
       <a class="btn" id="download-plan" href="#" download>下载重导日期清单 CSV</a>
+      <a class="btn ghost" id="download-diff" href="#" download>下载运单级差异明细 CSV</a>
     </form>
     <p class="hint">区间含首尾；上传后可任意更换区间重复试算，无需重传文件。
        规则：lo 不得早于基准号 B；B+1 到 hi 若缺流水，报出缺口且本次不出方案；
        同一流水号下待交日档与「基准 + 变更推得」当日明细完全一致（忽略行序）才可复用；
-       多个流水号并列最多时取较晚号。</p>
+       多个流水号并列最多时取较晚号。页面的差异总数、逐日截取明细与两个下载清单
+       都来自同一次推荐号重建，严格对应页面所示推荐流水号。</p>
     <div id="trial-msg" class="msg" hidden></div>
     <div id="result" class="result"></div>
   </section>
@@ -188,9 +190,15 @@
           原日空 = 新增到新日；新日空 = 从原日删除；两日皆有 = 跨日迁移并以新金额覆盖（同日同列即改金额）。</li>
       <li><b>复用判定：</b>每个营业日按 <code>运单号 → 金额(分)</code> 精确比较，与行序无关；
           引擎用逐日「不一致运单数」增量计数，单次变更只影响至多两个日档，打分精确且为 O(流水行数) 扫描。</li>
-      <li><b>内存：</b>变更 CSV（可达几十万行）始终逐行流式读取，不整份载入；仅基准/待交两张快照以映射形式驻留用于比对。</li>
+      <li><b>百万行日档内存平稳：</b>基准/待交日档逐行流式写入任务目录的 SQLite 磁盘索引
+          （<code>index.sqlite3</code>，可从旧任务 CSV 自动重建），试算时可变状态也落在一次性
+          scratch 库；进程内只保留 O(营业日数) 的计数与每页缓存，峰值 RSS 不随单日明细条数
+          线性增长。变更流水始终逐行读取；同营业日同运单重复行同额合并为一笔、异额会指出
+          首尾两个冲突行并拒收。大日档样本可用
+          <code>python3 scripts/gen_large_sample.py --out /tmp/large --rows 1000000</code> 生成。</li>
       <li><b>选优输出：</b>最大化可复用的待交日档数，平手取较晚流水号；<code>reexport_dates</code>
-          为最优号下所有不一致营业日（含待交缺档、推得为空等情形），并可下载 CSV 清单。</li>
+          为最优号下所有不一致营业日（含待交缺档、推得为空等情形），页面差异总数、逐日截取明细、
+          重导日期清单（<code>plan.csv</code>）与运单级差异流（<code>diff.csv</code>）均对应同一推荐号。</li>
       <li><b>运行：</b><code>docker compose up --build -d</code> 后访问 <code>http://localhost:8000</code>；
           上传文件保存在命名卷 <code>waybill-data</code> 的 <code>/data/jobs</code> 下。</li>
     </ul>
@@ -308,6 +316,9 @@ $("sample-gap").addEventListener("click", (e) => loadSample("gap_demo", e.curren
 $("download-plan").addEventListener("click", (e) => {
   if (!state.jobId || $("download-plan").getAttribute("href") === "#") e.preventDefault();
 });
+$("download-diff").addEventListener("click", (e) => {
+  if (!state.jobId || $("download-diff").getAttribute("href") === "#") e.preventDefault();
+});
 
 function validateRange() {
   const B = state.baselineSeq;
@@ -339,6 +350,7 @@ async function runTrial() {
       showMsg($("trial-msg"), "error", `<b>${esc(r.data?.error || "试算失败")}</b>${errs}`);
       $("result").innerHTML = "";
       $("download-plan").href = "#";
+      $("download-diff").href = "#";
       return;
     }
     renderResult(r.data);
@@ -366,6 +378,7 @@ function renderGaps(r) {
       ${flat}
     </div>`;
   $("download-plan").href = "#";
+  $("download-diff").href = "#";
 }
 
 function curveSvg(r) {
@@ -401,7 +414,7 @@ function dayDetails(d, targetSeq) {
     `<tr><td>${esc(w)}</td><td style="text-align:right">${a}</td></tr>`).join("");
   const right = (d.derived_detail || []).map(([w, a]) =>
     `<tr><td>${esc(w)}</td><td style="text-align:right">${a}</td></tr>`).join("");
-  const trunc = d.detail_truncated ? `<p class="hint">明细较多，每侧仅展示前 200 行；完整差异以重导 CSV / 服务端结果为准。</p>` : "";
+  const trunc = d.detail_truncated ? `<p class="hint">明细较多，每侧仅展示前 200 行；完整运单级差异请点上方「下载运单级差异明细 CSV」（对应推荐号 ${esc(targetSeq)}）。</p>` : "";
   const diffs = (d.diff_waybills || []).map(esc).join("、") || "（无）";
   return `<details class="diff"><summary>查看逐日对比（待交 ${d.pending_rows} 行 / 推得 ${d.derived_rows} 行，不一致 ${d.diff_count} 单${d.diff_truncated ? "，仅列前 100" : ""}）</summary>
     <p class="hint" style="margin:8px 0 0">不一致运单：${diffs}</p>
@@ -413,6 +426,9 @@ function dayDetails(d, targetSeq) {
 
 function renderOk(r) {
   const b = r.best;
+  const totalDiff = Number.isInteger(r.total_diff_count)
+    ? r.total_diff_count
+    : (r.day_results || []).reduce((sum, d) => sum + (d.diff_count || 0), 0);
   const reuseChips = r.reuse_dates.length
     ? r.reuse_dates.map((d) => `<span class="chip reuse">✓ ${esc(d)}</span>`).join("")
     : '<span class="hint">无</span>';
@@ -433,7 +449,9 @@ function renderOk(r) {
       <td>${esc(d.reason)}${d.match ? "" : dayDetails(d, b.seq)}</td>
     </tr>`).join("");
 
-  $("download-plan").href = `/api/jobs/${encodeURIComponent(state.jobId)}/plan.csv?lo=${state.lastLo}&hi=${state.lastHi}`;
+  const qs = `lo=${state.lastLo}&hi=${state.lastHi}`;
+  $("download-plan").href = `/api/jobs/${encodeURIComponent(state.jobId)}/plan.csv?${qs}`;
+  $("download-diff").href = `/api/jobs/${encodeURIComponent(state.jobId)}/diff.csv?${qs}`;
   $("result").innerHTML = `
     <div class="hero">
       <div class="hero-card best">
@@ -450,6 +468,11 @@ function renderOk(r) {
         <div class="label">须按该号重导日期</div>
         <div class="big" style="color:var(--bad)">${r.reexport_dates.length}<small> 天</small></div>
         <div class="note">${esc(tieText)}</div>
+      </div>
+      <div class="hero-card">
+        <div class="label">差异运单总数（@推荐号 ${esc(b.seq)}）</div>
+        <div class="big" style="color:var(--warn)">${totalDiff}<small> 单</small></div>
+        <div class="note">逐日不一致运单数精确合计；逐日表仅截取前 100 个单号、明细每侧前 200 行，完整清单见运单级 CSV</div>
       </div>
     </div>
 
@@ -475,7 +498,7 @@ function renderOk(r) {
     </div>
 
     <div class="panel">
-      <h3>逐日核对明细（目标号 ${esc(b.seq)}）</h3>
+      <h3>逐日核对明细（目标号 ${esc(b.seq)} · 差异合计 ${totalDiff} 单，与上方总数、下载清单同源）</h3>
       <div class="table-wrap"><table>
         <thead><tr><th>营业日</th><th>结论</th><th>待交行数</th><th>推得行数</th><th>不一致单</th><th>原因 / 对比</th></tr></thead>
         <tbody>${dayRows}</tbody></table></div>

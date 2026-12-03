@@ -1,16 +1,20 @@
 """核心引擎单元测试：语义、缺口、选优、平手规则与参数校验。"""
 
 import csv
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from app.csvio import CsvFormatError  # noqa: E402
 from app.engine import JobFiles, TrialError, analyze_trial  # noqa: E402
+from app.store import build_job_index  # noqa: E402
 
 SAMPLES = ROOT / "samples"
 SNAP_HEADER = ["营业日", "运单号", "金额(分)"]
@@ -235,6 +239,136 @@ class SemanticsTests(unittest.TestCase):
             self.assertEqual(result["best"]["tie_count"], 2)
             self.assertEqual(result["reuse_dates"], ["2026-11-02"])
             self.assertEqual(result["reexport_dates"], ["2026-11-01"])
+
+
+class DuplicateAndLargeDayTests(unittest.TestCase):
+    """同日同单重复行规则、首尾冲突行号与跨日更正同号计入。"""
+
+    def test_same_amount_duplicate_head_tail_merges_as_one(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            directory = Path(td)
+            # 首条数据行（第 2 行）与末行是同一 (日,单) 且同额，中间夹大量行
+            baseline_rows = [["D1", "WHEAD", 100]]
+            baseline_rows += [["D1", f"FILL{k:05d}", 100 + k] for k in range(500)]
+            baseline_rows.append(["D1", "WHEAD", 100])  # 末行，同额
+            write_csv(directory / "baseline.csv", SNAP_HEADER, baseline_rows)
+            write_csv(directory / "pending.csv", SNAP_HEADER,
+                      [["D1", "WHEAD", 100]] + [["D1", f"FILL{k:05d}", 100 + k]
+                                                for k in range(500)])
+            write_csv(directory / "changes.csv", CHANGE_HEADER, [])
+
+            index_path = build_job_index(directory)
+            self.assertTrue(index_path.is_file())
+            # 规范表中 WHEAD 只有一笔；重复计数为 1（物理 502 行 -> 规范 501 笔）
+            import sqlite3
+            conn = sqlite3.connect(f"file:{index_path}?mode=ro", uri=True)
+            try:
+                self.assertEqual(
+                    conn.execute(
+                        "SELECT amount, COUNT(*) FROM baseline WHERE waybill='WHEAD' "
+                        "GROUP BY amount").fetchall(),
+                    [(100, 1)],
+                )
+                meta = dict(conn.execute(
+                    "SELECT key, value FROM index_meta").fetchall())
+                import json
+                stats = json.loads(meta["baseline"])
+                self.assertEqual(stats["physical_rows"], 502)
+                self.assertEqual(stats["waybill_rows"], 501)
+                self.assertEqual(stats["duplicate_rows"], 1)
+            finally:
+                conn.close()
+
+            files = JobFiles(directory / "baseline.csv", directory / "pending.csv",
+                             directory / "changes.csv", baseline_seq=0)
+            result = analyze_trial(files, 0, 0)
+            self.assertEqual(result["status"], "ok")
+            self.assertEqual(result["best"]["seq"], 0)
+            self.assertEqual(result["best"]["reused_days"], 1)
+            self.assertEqual(result["total_diff_count"], 0)
+
+    def test_conflicting_duplicate_head_and_tail_reports_both_lines(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            directory = Path(td)
+            rows = [["D1", "WCONFLICT", 100]]  # 第 2 行（表头占第 1 行）
+            rows += [["D1", f"FILL{k:05d}", 100 + k] for k in range(2000)]
+            rows.append(["D1", "WCONFLICT", 200])  # 末行异额
+            last_lineno = len(rows) + 1
+            write_csv(directory / "baseline.csv", SNAP_HEADER, rows)
+            write_csv(directory / "pending.csv", SNAP_HEADER, [["D1", "WCONFLICT", 100]])
+            write_csv(directory / "changes.csv", CHANGE_HEADER, [])
+
+            with self.assertRaises(CsvFormatError) as ctx:
+                build_job_index(directory)
+            message = "；".join(ctx.exception.errors)
+            self.assertIn("第 2 行", message)
+            self.assertIn(f"第 {last_lineno} 行", message)
+            self.assertIn("WCONFLICT", message)
+            self.assertIn("100", message)
+            self.assertIn("200", message)
+            # 失败后不得留下半成品索引或临时库
+            self.assertFalse((directory / "index.sqlite3").exists())
+            leftovers = list(directory.glob(".index-build-*"))
+            self.assertEqual(leftovers, [])
+
+    def test_crossday_correction_move_out_and_in_count_same_seq(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            directory = Path(td)
+            # B=4：D1 有 W1(100) 与不动的 W2(200)
+            baseline = [["D1", "W1", 100], ["D1", "W2", 200]]
+            # 5 号一个事件：W1 从 D1 迁出到 D2 并改额 150（迁出+迁入同号）
+            changes = [[5, "W1", "D1", "D2", 150]]
+            # 待交正是 5 号时点：D1 只剩 W2，D2 有 W1
+            pending = [["D1", "W2", 200], ["D2", "W1", 150]]
+            files = make_job(directory, baseline, pending, changes, baseline_seq=4)
+
+            at_b = analyze_trial(files, 4, 4)
+            self.assertEqual(at_b["best"]["seq"], 4)
+            self.assertEqual(at_b["best"]["reused_days"], 0)
+
+            result = analyze_trial(files, 4, 5)
+            self.assertEqual(result["status"], "ok")
+            self.assertEqual(result["best"]["seq"], 5)
+            self.assertEqual(result["best"]["tie_count"], 1)
+            self.assertEqual(result["best"]["reused_days"], 2)
+            self.assertEqual(sorted(result["reuse_dates"]), ["D1", "D2"])
+            self.assertEqual(result["reexport_dates"], [])
+            self.assertEqual(result["total_diff_count"], 0)
+            # 曲线只有 4、5 两个候选点，5 号复用数为 2
+            curve = dict((s, v) for s, v in result["curve"])
+            self.assertEqual(curve[4], 0)
+            self.assertEqual(curve[5], 2)
+
+    def test_failed_trial_cleans_scratch_and_job_remains_retryable(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            directory = Path(td)
+            scratch = Path(td) / "scratch"
+            scratch.mkdir()
+            # changes 中混入一行非法金额，扫描到该行时引擎抛 CsvFormatError；
+            # 待交刻意等于修正后 2 号时点的状态（W1+W2）
+            bad_changes = [
+                [1, "W1", "", "D1", 100],
+                [2, "W2", "", "D1", "not-an-int"],
+            ]
+            files = make_job(directory, [["D1", "W1", 100]],
+                             [["D1", "W1", 100], ["D1", "W2", 200]],
+                             bad_changes, baseline_seq=0)
+            with mock.patch.dict(os.environ, {"WB_TRIAL_TMPDIR": str(scratch)}):
+                with self.assertRaises(CsvFormatError):
+                    analyze_trial(files, 0, 2)
+                leftovers = list(scratch.glob("wb-trial-*"))
+                self.assertEqual(leftovers, [])
+
+            # 仅修正 changes（上传任务的 CSV 仍在、持久索引仍可用），同一任务重新试算成功
+            write_csv(directory / "changes.csv", CHANGE_HEADER,
+                      [[1, "W1", "", "D1", 100], [2, "W2", "", "D1", 200]])
+            with mock.patch.dict(os.environ, {"WB_TRIAL_TMPDIR": str(scratch)}):
+                result = analyze_trial(files, 0, 2)
+                self.assertEqual(result["status"], "ok")
+                self.assertEqual(result["best"]["seq"], 2)
+                self.assertEqual(result["best"]["reused_days"], 1)
+                self.assertEqual(result["total_diff_count"], 0)
+                self.assertEqual(list(scratch.glob("wb-trial-*")), [])
 
 
 if __name__ == "__main__":

@@ -9,7 +9,8 @@
 - ``POST /api/upload``            上传基准快照 / 待交明细 / 基准流水号 / 变更 CSV
 - ``POST /api/trial``             在已上传任务上更换区间试算（无需重传）
 - ``GET  /api/jobs/<id>``         查询任务元信息与校验摘要
-- ``GET  /api/jobs/<id>/plan.csv`` 下载最优号下的重导日期清单
+- ``GET  /api/jobs/<id>/plan.csv`` 下载最优号下的重导日期清单（日期级）
+- ``GET  /api/jobs/<id>/diff.csv`` 下载最优号下的运单级全量差异（流式）
 """
 
 from __future__ import annotations
@@ -29,8 +30,12 @@ from flask import (
     Flask, Response, jsonify, render_template, request,
 )
 
-from .csvio import CsvFormatError, inspect_changes, load_snapshot
-from .engine import JobFiles, TrialError, analyze_trial, plan_csv_rows, parse_seq_param
+from .csvio import CsvFormatError, inspect_changes
+from .engine import (
+    JobFiles, TrialError, analyze_trial, iter_waybill_diff_rows,
+    parse_seq_param, plan_csv_rows, prepare_scan,
+)
+from .store import build_job_index, cleanup_stale_temp, read_index_stats
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = Path(os.environ.get("DATA_DIR", str(REPO_ROOT / "data")))
@@ -46,6 +51,44 @@ try:
     app.json.ensure_ascii = False
 except AttributeError:  # pragma: no cover - 旧版 Flask 兜底
     app.config["JSON_AS_ASCII"] = False
+
+# 清理上次进程被强杀可能残留的索引/试算临时库（正常请求均在 finally 自删）
+try:
+    cleanup_stale_temp(JOBS_DIR)
+except Exception:  # pragma: no cover - 清理失败不影响启动
+    app.logger.warning("stale temp cleanup failed", exc_info=True)
+
+
+def _csv_stream(rows: Any, filename: str, extra_headers: dict[str, str] | None = None) -> Response:
+    """把「行可迭代对象」包装成逐块写出的 CSV 响应（带 UTF-8 BOM）。
+
+    每块只缓存一行 CSV 文本，百万行差异也不会在进程内构造整份清单。
+    """
+    def generate():
+        buffer = io.StringIO()
+        writer = csv.writer(buffer)
+        first_chunk = True
+        for row in rows:
+            writer.writerow(row)
+            chunk = buffer.getvalue()
+            buffer.seek(0)
+            buffer.truncate(0)
+            if first_chunk:
+                yield "\ufeff" + chunk
+                first_chunk = False
+            else:
+                yield chunk
+
+    headers = {"Content-Disposition": f"attachment; filename={filename}"}
+    if extra_headers:
+        headers.update(extra_headers)
+    # 只给主类型：Flask/Werkzeug 会自动补上 charset=utf-8（勿在 mimetype
+    # 里自带 charset，否则该版本会重复追加）；UTF-8 BOM 另由首块写入。
+    return Response(
+        generate(),
+        mimetype="text/csv",
+        headers=headers,
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -76,16 +119,28 @@ def _read_meta(job_id: str) -> dict[str, Any]:
 
 
 def _summarize_job(job_dir: Path, baseline_seq: int) -> dict[str, Any]:
-    """解析三份文件并生成上传摘要；格式错误抛出 CsvFormatError。"""
-    baseline = load_snapshot(job_dir / "baseline.csv", "基准快照")
-    pending = load_snapshot(job_dir / "pending.csv", "待交明细")
+    """校验三份文件并生成上传摘要。
+
+    两份日档流式入库到任务索引（百万行级单日明细内存平稳）；
+    金额冲突会带两个冲突行号抛出 :class:`CsvFormatError`。
+    """
+    index_path = build_job_index(job_dir)
+    stats = read_index_stats(index_path)
+    baseline = stats["baseline"]
+    pending = stats["pending"]
     changes = inspect_changes(job_dir / "changes.csv")
 
     warnings: list[str] = []
     if baseline.duplicate_rows:
-        warnings.append(f"基准快照存在 {baseline.duplicate_rows} 条同运单重复行（金额一致，已幂等合并）")
+        warnings.append(
+            f"基准快照存在 {baseline.duplicate_rows} 条同营业日同运单重复行"
+            "（金额一致，已按一笔幂等合并）"
+        )
     if pending.duplicate_rows:
-        warnings.append(f"待交明细存在 {pending.duplicate_rows} 条同运单重复行（金额一致，已幂等合并）")
+        warnings.append(
+            f"待交明细存在 {pending.duplicate_rows} 条同营业日同运单重复行"
+            "（金额一致，已按一笔幂等合并）"
+        )
     if changes.errors:
         # inspect_changes 已收集前 20 条单调/字段问题
         raise CsvFormatError(changes.errors)
@@ -102,13 +157,15 @@ def _summarize_job(job_dir: Path, baseline_seq: int) -> dict[str, Any]:
         "summary": {
             "baseline": {
                 "physical_rows": baseline.physical_rows,
-                "days": len(baseline.days),
-                "waybill_rows": sum(len(m) for m in baseline.days.values()),
+                "days": baseline.days,
+                "waybill_rows": baseline.waybill_rows,
+                "duplicate_rows": baseline.duplicate_rows,
             },
             "pending": {
                 "physical_rows": pending.physical_rows,
-                "days": len(pending.days),
-                "waybill_rows": sum(len(m) for m in pending.days.values()),
+                "days": pending.days,
+                "waybill_rows": pending.waybill_rows,
+                "duplicate_rows": pending.duplicate_rows,
             },
             "changes": {
                 "rows": changes.rows,
@@ -350,18 +407,57 @@ def plan_csv(job_id: str):
             "gap_ranges": result["gap_ranges"],
         }), 409
 
-    buf = io.StringIO()
-    writer = csv.writer(buf)
-    for row in plan_csv_rows(result):
-        writer.writerow(row)
-    # UTF-8 BOM，便于 Excel 直接打开中文
-    content = "\ufeff" + buf.getvalue()
+    # 清单与 result.best.seq 同源（同一次推荐号重建），文件名与响应头都带推荐号
     best_seq = result["best"]["seq"]
     filename = f"reexport_dates_seq{best_seq}.csv"
-    return Response(
-        content,
-        mimetype="text/csv; charset=utf-8",
-        headers={"Content-Disposition": f"attachment; filename={filename}"},
+    rows = iter(plan_csv_rows(result))
+    return _csv_stream(
+        rows,
+        filename,
+        extra_headers={
+            "X-Recommended-Seq": str(best_seq),
+            "X-Total-Diff-Count": str(result.get("total_diff_count", 0)),
+        },
+    )
+
+
+@app.get("/api/jobs/<job_id>/diff.csv")
+def diff_csv(job_id: str):
+    """下载推荐号下**运单级**全量差异明细（流式 CSV，百万行不驻留内存）。
+
+    与 ``/api/trial``、``/plan.csv`` 使用相同的区间与选优规则：
+    先单遍扫描确定推荐号（缺口则 409），再重建该号状态并以游标逐行产出。
+    """
+    lo = request.args.get("lo")
+    hi = request.args.get("hi")
+    if lo is None or hi is None:
+        return jsonify({"error": "需要 query 参数 lo 与 hi"}), 400
+    try:
+        meta = _read_meta(job_id)
+        files = _files_from_meta(meta)
+        _lo, _hi, scan = prepare_scan(files, lo, hi)
+    except TrialError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except CsvFormatError as exc:
+        return jsonify({"error": "CSV 解析失败", "errors": exc.errors[:30]}), 422
+    except FileNotFoundError:
+        return jsonify({"error": "任务不存在或文件缺失"}), 404
+
+    if scan["gap_ranges"]:
+        return jsonify({
+            "error": "存在流水缺口，本次不出方案，无法生成差异明细",
+            "gap_ranges": scan["gap_ranges"],
+        }), 409
+
+    best_seq = scan["best_seq"]
+    if best_seq is None:  # 防御
+        return jsonify({"error": "指定区间内没有可评估的流水号"}), 400
+
+    filename = f"waybill_diff_seq{best_seq}.csv"
+    return _csv_stream(
+        iter_waybill_diff_rows(files, best_seq),
+        filename,
+        extra_headers={"X-Recommended-Seq": str(best_seq)},
     )
 
 

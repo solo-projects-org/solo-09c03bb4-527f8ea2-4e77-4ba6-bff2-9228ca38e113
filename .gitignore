@@ -6,3 +6,10 @@ venv/
 data/
 *.log
 .DS_Store
+# SQLite 派生索引与试算临时库（CSV 才是事实来源，可自动重建）
+*.sqlite3
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
+.index-build-*
+wb-trial-*
