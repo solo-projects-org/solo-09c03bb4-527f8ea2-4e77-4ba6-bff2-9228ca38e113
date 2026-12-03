@@ -1,0 +1,490 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>运单日档交接复用试算</title>
+<style>
+  :root {
+    --bg: #f4f6fb; --card: #ffffff; --ink: #1f2733; --muted: #667085;
+    --line: #e3e8f0; --primary: #2f6fed; --primary-dark: #1f56c8;
+    --ok: #15803d; --ok-bg: #e9f7ef; --bad: #b42318; --bad-bg: #fdeceb;
+    --warn: #9a6700; --warn-bg: #fdf3e0; --chip: #eef3ff;
+    --shadow: 0 1px 2px rgba(16,24,40,.05), 0 8px 24px rgba(16,24,40,.06);
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI",
+    "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+    background: var(--bg); color: var(--ink); line-height: 1.6; }
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 0 20px; }
+  header.topbar { background: linear-gradient(120deg, #1d3f8f, #2f6fed); color:#fff;
+    padding: 28px 0 26px; box-shadow: var(--shadow); }
+  header.topbar h1 { margin: 0 0 6px; font-size: 26px; letter-spacing: .5px; }
+  header.topbar p { margin: 0; opacity: .9; font-size: 14px; max-width: 820px; }
+  main { padding: 24px 0 48px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px;
+    padding: 22px 24px; margin: 18px 0; box-shadow: var(--shadow); }
+  h2 { font-size: 18px; margin: 0 0 16px; display:flex; align-items:center; gap:10px; }
+  .step-no { display:inline-flex; align-items:center; justify-content:center;
+    width:26px; height:26px; border-radius:50%; background: var(--primary); color:#fff;
+    font-size:14px; flex: none; }
+  .grid-3 { display:grid; grid-template-columns: repeat(3, 1fr); gap:14px; }
+  @media (max-width: 820px){ .grid-3 { grid-template-columns: 1fr; } }
+  .file-field { display:flex; flex-direction:column; gap:8px; border:1.5px dashed #c6d2ea;
+    border-radius:10px; padding:14px; background:#fafbff; cursor:pointer; transition:border-color .15s; }
+  .file-field:hover { border-color: var(--primary); }
+  .file-field span { font-size:13px; font-weight:600; color:#344054; }
+  .file-field input[type=file] { font-size:13px; width:100%; }
+  .file-field .fname { font-style:normal; font-size:12px; color:var(--muted);
+    white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .row { display:flex; flex-wrap:wrap; align-items:flex-end; gap:12px; margin-top:16px; }
+  .inline { display:flex; flex-direction:column; gap:4px; font-size:13px; color:#344054; font-weight:600; }
+  .inline input[type=number] { width:150px; }
+  input[type=number] { padding:9px 10px; border:1px solid #cfd7e6; border-radius:8px;
+    font-size:14px; background:#fff; color:var(--ink); }
+  input[type=number]:focus { outline:none; border-color:var(--primary); box-shadow:0 0 0 3px rgba(47,111,237,.15); }
+  .btn { display:inline-flex; align-items:center; gap:6px; padding:10px 18px; border-radius:9px;
+    border:1px solid #cfd7e6; background:#fff; color:#344054; font-size:14px; font-weight:600;
+    cursor:pointer; text-decoration:none; transition: all .15s; }
+  .btn:hover { border-color: var(--primary); color: var(--primary); }
+  .btn.primary { background: var(--primary); border-color: var(--primary); color:#fff; }
+  .btn.primary:hover { background: var(--primary-dark); color:#fff; }
+  .btn.ghost { background: #f6f8fd; }
+  .btn:disabled { opacity:.55; cursor:not-allowed; }
+  .or { color: var(--muted); font-size:13px; align-self:center; }
+  .hint { font-size:12.5px; color:var(--muted); margin:12px 0 0; }
+  .msg { margin-top:14px; border-radius:10px; padding:12px 14px; font-size:13.5px; }
+  .msg.error { background: var(--bad-bg); color: var(--bad); border:1px solid #f3c2bd; }
+  .msg.ok { background: var(--ok-bg); color: var(--ok); border:1px solid #bfe6cd; }
+  .msg.warn { background: var(--warn-bg); color: var(--warn); border:1px solid #f0ddb0; }
+  .msg ul { margin:6px 0 0; padding-left:20px; }
+  .summary { margin-top:16px; border-top:1px solid var(--line); padding-top:14px; }
+  .stat-grid { display:grid; grid-template-columns: repeat(auto-fit, minmax(150px,1fr)); gap:10px; }
+  .stat { background:#f8fafE; border:1px solid var(--line); border-radius:10px; padding:10px 12px; }
+  .stat .k { font-size:12px; color:var(--muted); }
+  .stat .v { font-size:18px; font-weight:700; margin-top:2px; }
+  .warnings { margin-top:10px; font-size:12.5px; color:var(--warn); }
+  details.walk { margin-top:10px; font-size:13px; color:#475467; }
+  details.walk summary { cursor:pointer; font-weight:600; color:var(--primary); }
+  details.walk ol { margin:8px 0 0; padding-left:22px; }
+  .trial-row { display:flex; flex-wrap:wrap; align-items:flex-end; gap:10px; }
+  .trial-row .tilde { padding-bottom:10px; color:var(--muted); }
+  .result { margin-top:18px; }
+  .hero { display:flex; flex-wrap:wrap; gap:18px; align-items:stretch; }
+  .hero-card { flex:1 1 220px; border-radius:12px; padding:18px 20px; border:1px solid var(--line); }
+  .hero-card.best { background: linear-gradient(135deg,#eef4ff,#f7faff); border-color:#c9d9fb; }
+  .hero-card .label { font-size:13px; color:var(--muted); }
+  .hero-card .big { font-size:40px; font-weight:800; color:var(--primary-dark); line-height:1.15; }
+  .hero-card .big small { font-size:15px; font-weight:600; color:var(--muted); }
+  .hero-card .note { font-size:12.5px; color:var(--muted); margin-top:6px; }
+  .panel { border:1px solid var(--line); border-radius:12px; padding:16px 18px; margin-top:14px; }
+  .panel h3 { margin:0 0 12px; font-size:15px; }
+  .chips { display:flex; flex-wrap:wrap; gap:8px; }
+  .chip { display:inline-flex; align-items:center; gap:6px; padding:5px 12px; border-radius:999px;
+    font-size:13px; font-weight:600; border:1px solid transparent; }
+  .chip.reuse { background:var(--ok-bg); color:var(--ok); border-color:#bfe6cd; }
+  .chip.reexport { background:var(--bad-bg); color:var(--bad); border-color:#f3c2bd; }
+  .chip.gap { background:var(--warn-bg); color:var(--warn); border-color:#f0ddb0; }
+  table { width:100%; border-collapse:collapse; font-size:13.5px; }
+  th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--muted); font-weight:600; font-size:12.5px; background:#f8fafE; }
+  tr:last-child td { border-bottom:none; }
+  .badge { display:inline-block; padding:2px 9px; border-radius:999px; font-size:12px; font-weight:700; }
+  .badge.ok { background:var(--ok-bg); color:var(--ok); }
+  .badge.no { background:var(--bad-bg); color:var(--bad); }
+  .table-wrap { overflow-x:auto; }
+  details.diff { margin-top:6px; }
+  details.diff summary { cursor:pointer; color:var(--primary); font-size:12.5px; font-weight:600; }
+  .diff-cols { display:grid; grid-template-columns:1fr 1fr; gap:12px; margin-top:8px; }
+  @media (max-width:720px){ .diff-cols { grid-template-columns:1fr; } }
+  .diff-cols h4 { margin:0 0 6px; font-size:12.5px; color:var(--muted); }
+  .diff-cols table { font-size:12.5px; }
+  .gap-box { background:var(--warn-bg); border:1px solid #f0ddb0; border-radius:12px; padding:18px 20px; }
+  .gap-box h3 { color:var(--warn); margin:0 0 8px; font-size:17px; }
+  .gap-box p { margin:4px 0; font-size:14px; }
+  .curve-wrap svg { width:100%; height:auto; display:block; }
+  .legend { font-size:12px; color:var(--muted); margin-top:6px; }
+  .doc ul { margin:6px 0 0; padding-left:22px; font-size:13.5px; color:#475467; }
+  .doc li { margin:5px 0; }
+  code { background:#f0f3fa; padding:1px 6px; border-radius:5px; font-size:12.5px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  footer { text-align:center; color:var(--muted); font-size:12.5px; padding:8px 0 30px; }
+  .spinner { display:inline-block; width:14px; height:14px; border:2px solid rgba(255,255,255,.5);
+    border-top-color:#fff; border-radius:50%; animation:spin .7s linear infinite; }
+  .btn:not(.primary) .spinner { border-color: rgba(47,111,237,.3); border-top-color: var(--primary); }
+  @keyframes spin { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="wrap">
+    <h1>运单日档交接复用试算</h1>
+    <p>上传基准快照、待交明细与按号递增的变更流水，填写基准流水号；随后可反复调整交接流水号区间试算，
+       找出能复用最多日档的流水号，并列出须按该号重导的日期。区间内缺流水时只报缺口、本次不出方案。</p>
+  </div>
+</header>
+
+<main class="wrap">
+  <section class="card">
+    <h2><span class="step-no">1</span>上传文件与基准流水号</h2>
+    <form id="upload-form">
+      <div class="grid-3">
+        <label class="file-field">
+          <span>① 基准快照 CSV<br>列：营业日, 运单号, 金额(分)</span>
+          <input type="file" name="baseline" accept=".csv,text/csv" required>
+          <em class="fname" data-role="fname">未选择文件</em>
+        </label>
+        <label class="file-field">
+          <span>② 待交明细 CSV<br>列：营业日, 运单号, 金额(分)</span>
+          <input type="file" name="pending" accept=".csv,text/csv" required>
+          <em class="fname" data-role="fname">未选择文件</em>
+        </label>
+        <label class="file-field">
+          <span>③ 变更 CSV（按流水号递增）<br>列：流水号, 运单号, 原日, 新日, 新金额</span>
+          <input type="file" name="changes" accept=".csv,text/csv" required>
+          <em class="fname" data-role="fname">未选择文件</em>
+        </label>
+      </div>
+      <div class="row">
+        <label class="inline">基准流水号 B
+          <input type="number" id="baseline_seq" name="baseline_seq" min="0" step="1" value="10" required>
+        </label>
+        <button class="btn primary" type="submit" id="upload-btn">上传并校验</button>
+        <span class="or">没有文件？</span>
+        <button class="btn" type="button" id="sample-crossday">载入跨日更正样例</button>
+        <button class="btn ghost" type="button" id="sample-gap">载入缺流水样例</button>
+      </div>
+    </form>
+    <div id="upload-msg" class="msg" hidden></div>
+    <div id="job-summary" class="summary" hidden></div>
+  </section>
+
+  <section class="card" id="trial-card" hidden>
+    <h2><span class="step-no">2</span>调整交接流水号区间试算</h2>
+    <form id="trial-form" class="trial-row">
+      <label class="inline">区间起点 lo（≥ 基准号 <b id="b-show">–</b>）
+        <input type="number" id="lo" min="0" step="1" required>
+      </label>
+      <span class="tilde">～</span>
+      <label class="inline">区间末号 hi（含首尾）
+        <input type="number" id="hi" min="0" step="1" required>
+      </label>
+      <button class="btn primary" type="submit" id="trial-btn">开始试算</button>
+      <a class="btn" id="download-plan" href="#" download>下载重导日期清单 CSV</a>
+    </form>
+    <p class="hint">区间含首尾；上传后可任意更换区间重复试算，无需重传文件。
+       规则：lo 不得早于基准号 B；B+1 到 hi 若缺流水，报出缺口且本次不出方案；
+       同一流水号下待交日档与「基准 + 变更推得」当日明细完全一致（忽略行序）才可复用；
+       多个流水号并列最多时取较晚号。</p>
+    <div id="trial-msg" class="msg" hidden></div>
+    <div id="result" class="result"></div>
+  </section>
+
+  <section class="card doc">
+    <h2>口径与实现说明</h2>
+    <ul>
+      <li><b>状态推得：</b>基准快照即基准号 B 时点状态；流水 <code>seq</code> 的事件按序叠加，
+          候选号 <code>s</code> 的状态 = 基准 + 所有 <code>B &lt; seq ≤ s</code> 的变更。
+          原日空 = 新增到新日；新日空 = 从原日删除；两日皆有 = 跨日迁移并以新金额覆盖（同日同列即改金额）。</li>
+      <li><b>复用判定：</b>每个营业日按 <code>运单号 → 金额(分)</code> 精确比较，与行序无关；
+          引擎用逐日「不一致运单数」增量计数，单次变更只影响至多两个日档，打分精确且为 O(流水行数) 扫描。</li>
+      <li><b>内存：</b>变更 CSV（可达几十万行）始终逐行流式读取，不整份载入；仅基准/待交两张快照以映射形式驻留用于比对。</li>
+      <li><b>选优输出：</b>最大化可复用的待交日档数，平手取较晚流水号；<code>reexport_dates</code>
+          为最优号下所有不一致营业日（含待交缺档、推得为空等情形），并可下载 CSV 清单。</li>
+      <li><b>运行：</b><code>docker compose up --build -d</code> 后访问 <code>http://localhost:8000</code>；
+          上传文件保存在命名卷 <code>waybill-data</code> 的 <code>/data/jobs</code> 下。</li>
+    </ul>
+  </section>
+</main>
+<footer>运单日档交接复用试算 · Flask + Docker Compose · 样例数据均为虚构</footer>
+
+<script>
+"use strict";
+const state = { jobId: null, baselineSeq: null, lastLo: null, lastHi: null };
+const $ = (id) => document.getElementById(id);
+
+function esc(v) {
+  return String(v ?? "").replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  }[c]));
+}
+function setBusy(btn, busy, busyText) {
+  if (!btn) return;
+  btn.disabled = busy;
+  if (busy) { btn.dataset.html = btn.innerHTML; btn.innerHTML = '<span class="spinner"></span> ' + esc(busyText || "处理中…"); }
+  else if (btn.dataset.html) { btn.innerHTML = btn.dataset.html; }
+}
+function showMsg(el, kind, html) {
+  el.hidden = false; el.className = "msg " + kind; el.innerHTML = html;
+}
+function clearMsg(el) { el.hidden = true; el.innerHTML = ""; }
+
+document.querySelectorAll('.file-field input[type=file]').forEach((inp) => {
+  inp.addEventListener('change', () => {
+    const em = inp.closest('.file-field').querySelector('.fname');
+    em.textContent = inp.files.length ? inp.files[0].name + "（" + (inp.files[0].size || 0) + " 字节）" : "未选择文件";
+  });
+});
+
+async function apiFetch(url, options) {
+  const resp = await fetch(url, options);
+  let data = null;
+  const ct = resp.headers.get('content-type') || '';
+  if (ct.includes('application/json')) { data = await resp.json(); }
+  else { data = { raw: await resp.text() }; }
+  return { ok: resp.ok, status: resp.status, data };
+}
+
+function renderUploadSummary(p) {
+  const s = p.summary;
+  const c = s.changes;
+  const warnHtml = (s.warnings && s.warnings.length)
+    ? `<div class="warnings">⚠ ${s.warnings.map(esc).join("<br>⚠ ")}</div>` : "";
+  const walkHtml = (p.walkthrough && p.walkthrough.length)
+    ? `<details class="walk" open><summary>样例导览（${esc(p.label || p.sample || "")}）</summary><ol>${
+        p.walkthrough.map((t) => `<li>${esc(t)}</li>`).join("")}</ol></details>`
+    : "";
+  $("job-summary").hidden = false;
+  $("job-summary").innerHTML = `
+    <div class="stat-grid">
+      <div class="stat"><div class="k">任务编号</div><div class="v" style="font-size:14px">${esc(p.job_id)}</div></div>
+      <div class="stat"><div class="k">基准流水号 B</div><div class="v">${esc(p.baseline_seq)}</div></div>
+      <div class="stat"><div class="k">基准快照 / 营业日</div><div class="v">${s.baseline.waybill_rows} 行 · ${s.baseline.days} 日</div></div>
+      <div class="stat"><div class="k">待交明细 / 营业日</div><div class="v">${s.pending.waybill_rows} 行 · ${s.pending.days} 日</div></div>
+      <div class="stat"><div class="k">变更流水行数</div><div class="v">${c.rows}</div></div>
+      <div class="stat"><div class="k">流水号范围</div><div class="v" style="font-size:15px">${esc(c.seq_min)} ～ ${esc(c.seq_max)}</div></div>
+    </div>
+    ${warnHtml}${walkHtml}`;
+}
+
+async function handleJobLoaded(p) {
+  state.jobId = p.job_id;
+  state.baselineSeq = p.baseline_seq;
+  $("baseline_seq").value = p.baseline_seq;
+  $("b-show").textContent = p.baseline_seq;
+  $("lo").value = p.defaults.lo;
+  $("hi").value = p.defaults.hi;
+  $("trial-card").hidden = false;
+  renderUploadSummary(p);
+  $("trial-card").scrollIntoView({ behavior: "smooth", block: "start" });
+  await runTrial();
+}
+
+$("upload-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  clearMsg($("upload-msg")); clearMsg($("trial-msg"));
+  const B = parseInt($("baseline_seq").value, 10);
+  if (!Number.isInteger(B) || B < 0) { showMsg($("upload-msg"), "error", "请填写有效的基准流水号（非负整数）"); return; }
+  const fd = new FormData($("upload-form"));
+  setBusy($("upload-btn"), true, "上传校验中");
+  try {
+    const r = await apiFetch("/api/upload", { method: "POST", body: fd });
+    if (!r.ok) {
+      const errs = (r.data && r.data.errors) ? `<ul>${r.data.errors.map(esc).map((x)=>`<li>${x}</li>`).join("")}</ul>` : "";
+      showMsg($("upload-msg"), "error", `<b>${esc(r.data?.error || "上传失败")}</b>${errs}`);
+    } else {
+      showMsg($("upload-msg"), "ok", `上传并校验通过，任务 <code>${esc(r.data.job_id)}</code> 已就绪。`);
+      await handleJobLoaded(r.data);
+    }
+  } catch (err) {
+    showMsg($("upload-msg"), "error", "网络错误：" + esc(err.message));
+  } finally { setBusy($("upload-btn"), false); }
+});
+
+async function loadSample(name, btn) {
+  clearMsg($("upload-msg")); clearMsg($("trial-msg"));
+  setBusy(btn, true, "装载样例中");
+  try {
+    const r = await apiFetch(`/api/sample/${name}`, { method: "POST" });
+    if (!r.ok) { showMsg($("upload-msg"), "error", `<b>${esc(r.data?.error || "样例装载失败")}</b>`); return; }
+    showMsg($("upload-msg"), "ok", `已装载样例「${esc(r.data.label || name)}」，可直接试算，也可修改区间反复试算。`);
+    await handleJobLoaded(r.data);
+  } catch (err) {
+    showMsg($("upload-msg"), "error", "网络错误：" + esc(err.message));
+  } finally { setBusy(btn, false); }
+}
+$("sample-crossday").addEventListener("click", (e) => loadSample("crossday", e.currentTarget));
+$("sample-gap").addEventListener("click", (e) => loadSample("gap_demo", e.currentTarget));
+$("download-plan").addEventListener("click", (e) => {
+  if (!state.jobId || $("download-plan").getAttribute("href") === "#") e.preventDefault();
+});
+
+function validateRange() {
+  const B = state.baselineSeq;
+  const lo = parseInt($("lo").value, 10);
+  const hi = parseInt($("hi").value, 10);
+  if (!Number.isInteger(lo) || !Number.isInteger(hi)) return { error: "区间起点与末号都必须是整数" };
+  if (lo < B) return { error: `区间起点 lo=${lo} 不能早于基准流水号 B=${B}` };
+  if (hi < lo) return { error: `区间末号 hi=${hi} 不能小于起点 lo=${lo}` };
+  return { lo, hi };
+}
+
+$("trial-form").addEventListener("submit", async (e) => { e.preventDefault(); await runTrial(); });
+
+async function runTrial() {
+  if (!state.jobId) { showMsg($("trial-msg"), "warn", "请先上传文件或装载样例。"); return; }
+  clearMsg($("trial-msg"));
+  const v = validateRange();
+  if (v.error) { showMsg($("trial-msg"), "error", esc(v.error)); return; }
+  state.lastLo = v.lo; state.lastHi = v.hi;
+  const btn = $("trial-btn");
+  setBusy(btn, true, "逐行扫描试算中");
+  try {
+    const r = await apiFetch("/api/trial", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ job_id: state.jobId, lo: v.lo, hi: v.hi })
+    });
+    if (!r.ok) {
+      const errs = (r.data && r.data.errors) ? `<ul>${r.data.errors.map((x)=>`<li>${esc(x)}</li>`).join("")}</ul>` : "";
+      showMsg($("trial-msg"), "error", `<b>${esc(r.data?.error || "试算失败")}</b>${errs}`);
+      $("result").innerHTML = "";
+      $("download-plan").href = "#";
+      return;
+    }
+    renderResult(r.data);
+  } catch (err) {
+    showMsg($("trial-msg"), "error", "网络错误：" + esc(err.message));
+  } finally { setBusy(btn, false); }
+}
+
+function renderGaps(r) {
+  const ranges = r.gap_ranges.map((g) =>
+    `<tr><td>${g.start === g.end ? esc(g.start) : `${esc(g.start)} ～ ${esc(g.end)}`}</td><td>${g.count}</td></tr>`
+  ).join("");
+  const flat = r.missing_sequences ? `<p style="margin-top:10px">缺失流水号：
+    <span class="chips">${r.missing_sequences.slice(0, 300).map((x) => `<span class="chip gap">${x}</span>`).join("")}
+    ${r.missing_sequences.length > 300 ? `<span class="chip gap">…共 ${r.missing_sequences.length} 个</span>` : ""}</span></p>` : "";
+  $("result").innerHTML = `
+    <div class="gap-box">
+      <h3>⚠ 检测到流水缺口，本次不出方案</h3>
+      <p>${esc(r.message)}</p>
+      <p style="font-size:13px">检查范围：基准号 ${r.baseline_seq} 之后 ～ 区间末号 ${r.range.hi}（起点 lo=${r.range.lo}）。
+         请补传/补齐缺失流水后重新试算；在缺口未补齐前，不会给出推荐流水号与重导日期。</p>
+      <div class="table-wrap" style="margin-top:10px"><table>
+        <thead><tr><th>缺口区间（流水号）</th><th>缺号数量</th></tr></thead>
+        <tbody>${ranges}</tbody></table></div>
+      ${flat}
+    </div>`;
+  $("download-plan").href = "#";
+}
+
+function curveSvg(r) {
+  const curve = r.curve || [];
+  if (curve.length < 2) return '<p class="hint">候选点不足，无曲线。</p>';
+  const W = 760, H = 190, PADL = 46, PADR = 16, PADT = 18, PADB = 30;
+  const lo = r.range.lo, hi = r.range.hi;
+  const yMax = Math.max(1, r.best.total_pending_days || 1);
+  const x = (seq) => PADL + (hi === lo ? 0.5 : (seq - lo) / (hi - lo)) * (W - PADL - PADR);
+  const y = (v) => PADT + (1 - v / yMax) * (H - PADT - PADB);
+  const pts = curve.map(([s, v]) => `${x(s).toFixed(1)},${y(v).toFixed(1)}`).join(" ");
+  const area = `${PADL},${H - PADB} ${pts} ${x(curve[curve.length-1][0]).toFixed(1)},${H - PADB}`;
+  const by = [0, yMax/2, yMax].map((v) =>
+    `<line x1="${PADL}" y1="${y(v)}" x2="${W-PADR}" y2="${y(v)}" stroke="#eef1f6"/>
+     <text x="${PADL-8}" y="${y(v)+4}" text-anchor="end" font-size="11" fill="#667085">${v}</text>`).join("");
+  const bx = [lo, Math.round((lo+hi)/2), hi].map((s) =>
+    `<text x="${x(s)}" y="${H-10}" text-anchor="middle" font-size="11" fill="#667085">${s}</text>`).join("");
+  const bs = r.best.seq;
+  const bestX = x(bs), bestY = y(r.best.reused_days);
+  return `<div class="curve-wrap"><svg viewBox="0 0 ${W} ${H}" role="img" aria-label="各流水号可复用日档数曲线">
+    ${by}${bx}
+    <polygon points="${area}" fill="rgba(47,111,237,.10)"/>
+    <polyline points="${pts}" fill="none" stroke="#2f6fed" stroke-width="2.2" stroke-linejoin="round"/>
+    <line x1="${bestX}" y1="${PADT}" x2="${bestX}" y2="${H-PADB}" stroke="#b42318" stroke-width="1.4" stroke-dasharray="5 4"/>
+    <circle cx="${bestX}" cy="${bestY}" r="5" fill="#b42318" stroke="#fff" stroke-width="2"/>
+    <text x="${Math.min(bestX+8, W-PADR-120)}" y="${Math.max(bestY-10, PADT+10)}" font-size="12" font-weight="700" fill="#b42318">最优 ${bs}：${r.best.reused_days} 日</text>
+  </svg></div>
+  <div class="legend">横轴：交接流水号（区间 ${lo}～${hi}，采样 ${curve.length} 点）；纵轴：该号下可复用的待交日档数；红色虚线为选定号（平手取较晚）。</div>`;
+}
+
+function dayDetails(d, targetSeq) {
+  const left = (d.pending_detail || []).map(([w, a]) =>
+    `<tr><td>${esc(w)}</td><td style="text-align:right">${a}</td></tr>`).join("");
+  const right = (d.derived_detail || []).map(([w, a]) =>
+    `<tr><td>${esc(w)}</td><td style="text-align:right">${a}</td></tr>`).join("");
+  const trunc = d.detail_truncated ? `<p class="hint">明细较多，每侧仅展示前 200 行；完整差异以重导 CSV / 服务端结果为准。</p>` : "";
+  const diffs = (d.diff_waybills || []).map(esc).join("、") || "（无）";
+  return `<details class="diff"><summary>查看逐日对比（待交 ${d.pending_rows} 行 / 推得 ${d.derived_rows} 行，不一致 ${d.diff_count} 单${d.diff_truncated ? "，仅列前 100" : ""}）</summary>
+    <p class="hint" style="margin:8px 0 0">不一致运单：${diffs}</p>
+    <div class="diff-cols">
+      <div><h4>待交日档</h4><div class="table-wrap"><table><thead><tr><th>运单号</th><th style="text-align:right">金额(分)</th></tr></thead><tbody>${left}</tbody></table></div></div>
+      <div><h4>基准+变更推得（${esc(d.day)} @ 流水号 ${esc(targetSeq)}）</h4><div class="table-wrap"><table><thead><tr><th>运单号</th><th style="text-align:right">金额(分)</th></tr></thead><tbody>${right}</tbody></table></div></div>
+    </div>${trunc}</details>`;
+}
+
+function renderOk(r) {
+  const b = r.best;
+  const reuseChips = r.reuse_dates.length
+    ? r.reuse_dates.map((d) => `<span class="chip reuse">✓ ${esc(d)}</span>`).join("")
+    : '<span class="hint">无</span>';
+  const reexportChips = r.reexport_dates.length
+    ? r.reexport_dates.map((d) => `<span class="chip reexport">↻ ${esc(d)}</span>`).join("")
+    : '<span class="hint">无 —— 全部待交日档在该号下均可复用</span>';
+  const tieText = b.tie_count > 1
+    ? `共有 <b>${b.tie_count}</b> 个流水号达到最多复用数；按「平手取较晚号」选定 <b>${b.seq}</b>${b.tie_seqs.length ? `（并列示例：${b.tie_seqs.map(esc).join("、")}${b.tie_count > b.tie_seqs.length ? " …" : ""}）` : ""}。`
+    : `该号为区间内唯一达到最多复用数的流水号。`;
+  const topRows = r.top_candidates.map((c, i) =>
+    `<tr><td>${i + 1}</td><td><b>${esc(c.seq)}</b>${c.seq === b.seq ? ' <span class="badge ok">选定</span>' : ""}</td><td>${c.reused_days} / ${b.total_pending_days}</td></tr>`
+  ).join("");
+  const dayRows = r.day_results.map((d) => `
+    <tr>
+      <td><b>${esc(d.day)}</b></td>
+      <td>${d.match ? '<span class="badge ok">可复用</span>' : '<span class="badge no">须重导</span>'}</td>
+      <td>${d.pending_rows}</td><td>${d.derived_rows}</td><td>${d.diff_count}</td>
+      <td>${esc(d.reason)}${d.match ? "" : dayDetails(d, b.seq)}</td>
+    </tr>`).join("");
+
+  $("download-plan").href = `/api/jobs/${encodeURIComponent(state.jobId)}/plan.csv?lo=${state.lastLo}&hi=${state.lastHi}`;
+  $("result").innerHTML = `
+    <div class="hero">
+      <div class="hero-card best">
+        <div class="label">推荐交接流水号（平手取较晚）</div>
+        <div class="big">${esc(b.seq)}</div>
+        <div class="note">区间 [${r.range.lo}, ${r.range.hi}] 共 ${r.candidate_count} 个候选号 · 扫描变更 ${r.change_rows_seen} 行</div>
+      </div>
+      <div class="hero-card">
+        <div class="label">可复用日档</div>
+        <div class="big">${b.reused_days}<small> / ${b.total_pending_days} 个待交日档</small></div>
+        <div class="note">复用率 ${b.reuse_rate === null ? "–" : (b.reuse_rate * 100).toFixed(1) + "%"}</div>
+      </div>
+      <div class="hero-card">
+        <div class="label">须按该号重导日期</div>
+        <div class="big" style="color:var(--bad)">${r.reexport_dates.length}<small> 天</small></div>
+        <div class="note">${esc(tieText)}</div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h3>✅ 可直接复用的日期（${r.reuse_dates.length}）</h3>
+      <div class="chips">${reuseChips}</div>
+    </div>
+    <div class="panel">
+      <h3>↻ 须按流水号 ${esc(b.seq)} 重导的日期（${r.reexport_dates.length}）</h3>
+      <div class="chips">${reexportChips}</div>
+    </div>
+
+    <div class="panel">
+      <h3>各候选号复用数曲线</h3>
+      ${curveSvg(r)}
+    </div>
+
+    <div class="panel">
+      <h3>候选榜（前 ${r.top_candidates.length}，按复用数降序、同数取较晚号）</h3>
+      <div class="table-wrap"><table>
+        <thead><tr><th>#</th><th>流水号</th><th>可复用日档</th></tr></thead>
+        <tbody>${topRows}</tbody></table></div>
+    </div>
+
+    <div class="panel">
+      <h3>逐日核对明细（目标号 ${esc(b.seq)}）</h3>
+      <div class="table-wrap"><table>
+        <thead><tr><th>营业日</th><th>结论</th><th>待交行数</th><th>推得行数</th><th>不一致单</th><th>原因 / 对比</th></tr></thead>
+        <tbody>${dayRows}</tbody></table></div>
+    </div>`;
+}
+
+function renderResult(r) {
+  if (r.status === "gaps") { renderGaps(r); } else { renderOk(r); }
+}
+</script>
+</body>
+</html>

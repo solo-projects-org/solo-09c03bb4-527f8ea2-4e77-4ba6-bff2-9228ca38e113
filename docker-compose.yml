@@ -1,0 +1,22 @@
+services:
+  waybill-reconcile:
+    build: .
+    image: waybill-daily-reuse:latest
+    container_name: waybill-reconcile
+    ports:
+      - "8000:8000"
+    environment:
+      # 上传的三份 CSV 与任务元数据保存在命名卷中，容器重建后仍在
+      DATA_DIR: /data
+    volumes:
+      - waybill-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3).status==200 else 1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+volumes:
+  waybill-data:
